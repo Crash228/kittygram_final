@@ -1,1 +1,142 @@
+name: Kittygram CI/CD
 
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # ---------- Тесты бэкенда: ruff + pytest/Django ----------
+  backend_tests:
+    name: Линтер ruff и тесты бэкенда
+    runs-on: ubuntu-latest
+    steps:
+      - name: Проверка репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Установка зависимостей
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff
+          pip install -r backend/requirements.txt
+
+      - name: Проверка кода линтером ruff
+        run: ruff check backend/
+
+      - name: Запуск тестов бэкенда (pytest + Django)
+        run: pytest backend/cats/tests.py
+
+  # ---------- Тесты фронтенда ----------
+  frontend_tests:
+    name: Тесты фронтенда
+    runs-on: ubuntu-latest
+    steps:
+      - name: Проверка репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Установка зависимостей
+        run: npm ci
+        working-directory: frontend
+
+      - name: Запуск тестов фронтенда
+        run: npm test
+        working-directory: frontend
+        env:
+          CI: true
+
+  # ---------- Сборка и публикация образов на Docker Hub ----------
+  build_and_push_to_docker_hub:
+    name: Сборка и публикация образов на Docker Hub
+    runs-on: ubuntu-latest
+    needs: [backend_tests, frontend_tests]
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Проверка репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Вход в Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Сборка и публикация образа kittygram_backend
+        uses: docker/build-push-action@v6
+        with:
+          context: backend/
+          push: true
+          tags: ${{ secrets.DOCKER_USERNAME }}/kittygram_backend:latest
+
+      - name: Сборка и публикация образа kittygram_frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend/
+          push: true
+          tags: ${{ secrets.DOCKER_USERNAME }}/kittygram_frontend:latest
+
+      - name: Сборка и публикация образа kittygram_gateway
+        uses: docker/build-push-action@v6
+        with:
+          context: nginx/
+          push: true
+          tags: ${{ secrets.DOCKER_USERNAME }}/kittygram_gateway:latest
+
+  # ---------- Уведомление в Telegram ----------
+  send_telegram_message:
+    name: Уведомление в Telegram
+    runs-on: ubuntu-latest
+    needs: [backend_tests, frontend_tests, build_and_push_to_docker_hub]
+    if: success()
+    steps:
+      - name: Отправка сообщения об успешном завершении
+        uses: appleboy/telegram-action@master
+        with:
+          to: ${{ secrets.TELEGRAM_TO }}
+          token: ${{ secrets.TELEGRAM_TOKEN }}
+          format: html
+          message: |
+            ✅ <b>Kittygram</b>: workflow успешно завершён!
+            🐱 Тесты пройдены, образы обновлены на Docker Hub.
+            📦 Репозиторий: ${{ github.repository }}
+            💬 Коммит: ${{ github.event.head_commit.message }}
+
+  # ============================================================
+  # Деплой на сервер — включите, когда получите учебный сервер:
+  # 1) раскомментируйте job ниже;
+  # 2) добавьте секреты SSH_HOST, SSH_USER, SSH_PRIVATE_KEY,
+  #    SSH_PASSPHRASE (пароль ключа, если он задан);
+  # 3) добавьте этот job в needs у send_telegram_message.
+  # ============================================================
+  # deploy:
+  #   name: Деплой на сервер
+  #   runs-on: ubuntu-latest
+  #   needs: build_and_push_to_docker_hub
+  #   if: github.ref == 'refs/heads/main'
+  #   steps:
+  #     - name: Запуск команд по SSH
+  #       uses: appleboy/ssh-action@master
+  #       with:
+  #         host: ${{ secrets.SSH_HOST }}
+  #         username: ${{ secrets.SSH_USER }}
+  #         key: ${{ secrets.SSH_PRIVATE_KEY }}
+  #         passphrase: ${{ secrets.SSH_PASSPHRASE }}
+  #         script: |
+  #           cd kittygram
+  #           sudo docker compose -f docker-compose.production.yml pull
+  #           sudo docker compose -f docker-compose.production.yml down
+  #           sudo docker compose -f docker-compose.production.yml up -d
+  #           sudo docker compose -f docker-compose.production.yml exec backend python manage.py collectstatic
+  #           sudo docker compose -f docker-compose.production.yml exec backend python manage.py migrate
